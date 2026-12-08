@@ -3,8 +3,10 @@
 Nothing here needs root or touches the system: hives are built in memory and
 BlueZ stores are temporary directories.
 """
+import argparse
 import contextlib
 import copy
+import io
 import os
 import struct
 import sys
@@ -396,6 +398,84 @@ class BackupTests(StoreCase):
             with tarfile.open(path) as t:
                 member = t.extractfile(f"var/lib/bluetooth/{ADAPTER}/C1:23:45:67:89:AF/info")
                 self.assertEqual(member.read().decode(), MX_INFO)
+
+
+PAD_INFO = ("[General]\nName=Game Pad\nAddressType=public\nSupportedTechnologies=LE;\n\n[LongTermKey]\n"
+            "Key=44444444444444444444444444444444\nAuthenticated=0\nEncSize=16\nEDiv=5\nRand=6\n")
+
+
+class SelectionTests(StoreCase):
+    def test_parse_selection(self):
+        parse = ubtuntu_sync.parse_selection
+        self.assertEqual(parse("1 3", 3), [0, 2])
+        self.assertEqual(parse("  3 1 3 ", 3), [0, 2])
+        self.assertEqual(parse("1,2", 2), [0, 1])
+        self.assertEqual(parse("", 3), [])
+        for bad in ("0", "4", "x", "1.5", "-1", "²", "1 two"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse(bad, 3)
+
+    def test_asks_again_after_bad_input(self):
+        answers = iter(["7", "one", "2"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            picked = ubtuntu_sync.choose(["a", "b", "c"], ask=lambda _: next(answers))
+        self.assertEqual(picked, ["b"])
+        self.assertEqual(out.getvalue().count("try again"), 2)
+
+    def test_enter_ctrl_d_and_ctrl_c_cancel(self):
+        for answer in ("", EOFError(), KeyboardInterrupt()):
+            ask = mock.Mock(side_effect=[answer])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ubtuntu_sync.choose(["a"], ask=ask), [])
+
+    def run_sync(self, store, answers, dry_run=False):
+        run = mock.Mock(return_value=mock.Mock(returncode=1, stdout="", stderr=""))  # pgrep: not running
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as backups, \
+                mock.patch.multiple(ubtuntu_sync, BLUEZ=store.root, BACKUP_DIR=backups, run=run,
+                                    load_hive=mock.Mock(return_value=(windows_hive(), "test hive", 0))), \
+                mock.patch.object(ubtuntu_sync.time, "sleep"), \
+                mock.patch.object(ubtuntu_sync.sys, "stdin", mock.Mock(isatty=lambda: True)), \
+                mock.patch("builtins.input", side_effect=answers) as ask, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            ubtuntu_sync.sync(argparse.Namespace(dry_run=dry_run, hive=None, device=None))
+            backups_made = os.listdir(backups)
+        return out.getvalue(), ask, run, backups_made
+
+    def test_only_the_chosen_device_is_synced(self):
+        s = self.store({"C1:23:45:67:89:AF": MX_INFO, "AA:BB:CC:DD:EE:01": PAD_INFO})
+        out, _, _, backups = self.run_sync(s, ["2"])
+        self.assertIn("  1. MX Master 4 (C1:23:45:67:89:B0): C1:23:45:67:89:AF -> C1:23:45:67:89:B0", out)
+        self.assertIn("  2. Game", out)
+        self.assertIn("Syncing: 2. Game", out)
+        self.assertEqual(len(backups), 1)
+        self.assertIn("Key=" + "0" * 32, s.read("AA:BB:CC:DD:EE:01"))  # chosen: now has Windows' key
+        self.assertEqual(s.read("C1:23:45:67:89:AF"), MX_INFO)  # not chosen: untouched and not moved
+        self.assertNotIn("C1:23:45:67:89:B0", s.entries())
+
+    def test_both_chosen(self):
+        s = self.store({"C1:23:45:67:89:AF": MX_INFO, "AA:BB:CC:DD:EE:01": PAD_INFO})
+        self.run_sync(s, ["2 1"])
+        self.assertEqual(s.entries(), ["AA:BB:CC:DD:EE:01", "C1:23:45:67:89:B0"])
+        self.assertIn("Key=" + "0" * 32, s.read("AA:BB:CC:DD:EE:01"))
+
+    def test_empty_answer_changes_nothing(self):
+        s = self.store({"C1:23:45:67:89:AF": MX_INFO, "AA:BB:CC:DD:EE:01": PAD_INFO})
+        out, _, run, backups = self.run_sync(s, [""])
+        self.assertIn("Nothing changed.", out)
+        self.assertEqual(backups, [])
+        self.assertFalse(any("systemctl" in c.args[0] for c in run.call_args_list))
+        self.assertEqual((s.read("C1:23:45:67:89:AF"), s.read("AA:BB:CC:DD:EE:01")), (MX_INFO, PAD_INFO))
+
+    def test_dry_run_lists_numbers_without_asking(self):
+        s = self.store({"C1:23:45:67:89:AF": MX_INFO, "AA:BB:CC:DD:EE:01": PAD_INFO})
+        out, ask, _, backups = self.run_sync(s, AssertionError("should not ask"), dry_run=True)
+        ask.assert_not_called()
+        self.assertIn("  2. Game", out)
+        self.assertIn("Dry run: nothing changed.", out)
+        self.assertEqual(backups, [])
+        self.assertEqual((s.read("C1:23:45:67:89:AF"), s.read("AA:BB:CC:DD:EE:01")), (MX_INFO, PAD_INFO))
 
 
 if __name__ == "__main__":

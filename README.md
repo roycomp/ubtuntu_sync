@@ -25,20 +25,32 @@ to the address Windows paired with.
    ./ubtuntu_sync.py
    ```
 
-   It asks for your sudo password, shows what it is about to change, and asks
-   before changing anything:
+   It asks for your sudo password, then lists every device it can sync, with a
+   number and what would change for each. Type the numbers of the devices to
+   sync, separated by spaces. Only those are touched. Press Enter on its own to
+   cancel without changing anything.
 
    ```
    Windows registry: /dev/nvme0n1p4 (mounted read-only for this run, now unmounted)
      ControlSet001, last written 2026-01-15 09:30
 
-     MX Master 4 (C1:23:45:67:89:B0): C1:23:45:67:89:AF -> C1:23:45:67:89:B0
-         - long-term key replaced with Windows' key
-         - identity resolving key replaced with Windows' key
-     Game Controller (AA:BB:CC:DD:EE:01): not paired in Ubuntu, skipped
+   Devices that can be synced:
+     1. MX Master 4 (C1:23:45:67:89:B0): C1:23:45:67:89:AF -> C1:23:45:67:89:B0
+          - long-term key replaced with Windows' key
+          - identity resolving key replaced with Windows' key
+     2. Game Controller (AA:BB:CC:DD:EE:01): keys updated
+          - long-term key replaced with Windows' key
 
-   Apply these changes? [y/N]
+   Other devices:
+     Keyboard (AA:BB:CC:DD:EE:02): not paired in Ubuntu, skipped
+
+   Which devices should be synced? Enter their numbers separated by spaces (e.g. 1 3), or press Enter to cancel: 1
+
+   Syncing: 1. MX Master 4 (C1:23:45:67:89:B0)
    ```
+
+   If you type something that isn't a listed number, it asks again and changes
+   nothing.
 
 4. Move or click the device. It now works in both systems.
 
@@ -46,8 +58,7 @@ Options:
 
 | Option | What it does |
 |---|---|
-| `--dry-run` | Show what would change, change nothing |
-| `-y`, `--yes` | Don't ask before applying |
+| `--dry-run` | List the devices and what would change, change nothing |
 | `--device /dev/nvme0n1p4` | Use this partition as the Windows drive instead of searching |
 | `--hive PATH` | Read this `SYSTEM` registry file instead of finding one |
 
@@ -84,7 +95,8 @@ packages.
 
 - Nothing is written outside `/var/lib/bluetooth`. A guard checks every path
   before writing.
-- Nothing changes until you confirm, or never if you use `--dry-run`.
+- Nothing changes until you pick devices by number, and only the devices you
+  pick are changed. `--dry-run` never changes anything.
 - All of `/var/lib/bluetooth` is backed up to `/root/bluetooth-backups/` first.
   The backup is checked to contain the files about to change before going on.
 - The Bluetooth service is stopped, and confirmed stopped, during the edit, so

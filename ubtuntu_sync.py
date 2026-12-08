@@ -3,8 +3,8 @@
 
 Workflow: pair the device in Ubuntu, then in Windows, Restart into Ubuntu, then run
 
-    ./ubtuntu_sync.py             show what will change, ask, apply
-    ./ubtuntu_sync.py --dry-run   only show what would change
+    ./ubtuntu_sync.py             list the devices, pick which to sync by number, apply
+    ./ubtuntu_sync.py --dry-run   only list the devices and what would change
 
 The Windows partition is only ever read; see README.md for how that is enforced.
 """
@@ -587,6 +587,37 @@ def bluetoothd_running():
     return run(["pgrep", "-x", "bluetoothd"], check=False).returncode == 0
 
 
+# --- Choosing devices ------------------------------------------------------------
+
+def parse_selection(text, count):
+    """Turn "1 3" into [0, 2]. An empty answer picks nothing; anything that
+    isn't one of the listed numbers raises ValueError."""
+    picked = []
+    for token in text.replace(",", " ").split():
+        if not re.fullmatch(r"[0-9]+", token) or not 1 <= int(token) <= count:
+            choices = "1" if count == 1 else f"a number from 1 to {count}"
+            raise ValueError(f"{token!r} isn't {choices}")
+        if int(token) - 1 not in picked:
+            picked.append(int(token) - 1)
+    return sorted(picked)
+
+
+def choose(actions, ask=None):
+    """Ask which of the numbered devices to sync. Returns the chosen actions."""
+    ask = ask or input
+    while True:
+        try:
+            text = ask("\nWhich devices should be synced? Enter their numbers separated by spaces "
+                       "(e.g. 1 3), or press Enter to cancel: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return []
+        try:
+            return [actions[i] for i in parse_selection(text, len(actions))]
+        except ValueError as e:
+            print(f"  {e}. Nothing was changed; try again.")
+
+
 # --- Main ------------------------------------------------------------------------
 
 def sync(args):
@@ -595,30 +626,35 @@ def sync(args):
     data, where, mtime = load_hive(args.hive, args.device)  # Windows is done with after this line
     windows, cs = read_windows(data)
     print(f"Windows registry: {where}")
-    print(f"  {cs}, last written {time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))}\n")
+    print(f"  {cs}, last written {time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))}")
 
     actions, messages = plan(BLUEZ, windows)
-    for a in actions:
-        move = f"{a['src']} -> {a['dst']}" if a["src"] != a["dst"] else "keys updated"
-        print(f"  {a['label']}: {move}")
-        for n in a["notes"]:
-            print(f"      - {n}")
-    for m in messages:
-        print(f"  {m}")
+    if actions:
+        print("\nDevices that can be synced:")
+        for number, a in enumerate(actions, 1):
+            move = f"{a['src']} -> {a['dst']}" if a["src"] != a["dst"] else "keys updated"
+            print(f"  {number}. {a['label']}: {move}")
+            for n in a["notes"]:
+                print(f"       - {n}")
+    if messages:
+        print("\nOther devices:" if actions else "")
+        for m in messages:
+            print(f"  {m}")
     if not actions:
-        print("\nNothing to change.")
+        print("\nNothing to sync.")
         return
     if args.dry_run:
         print("\nDry run: nothing changed.")
         return
-    if not args.yes:
-        if not sys.stdin.isatty():
-            raise SyncError("run this in a terminal to confirm, or pass --yes")
-        if input("\nApply these changes? [y/N] ").strip().lower() not in ("y", "yes"):
-            print("Nothing changed.")
-            return
+    if not sys.stdin.isatty():
+        raise SyncError("run this in a terminal to choose which devices to sync")
+    selected = choose(actions)
+    if not selected:
+        print("Nothing changed.")
+        return
+    print("\nSyncing: " + ", ".join(f"{actions.index(a) + 1}. {a['label']}" for a in selected))
 
-    backup = make_backup(BLUEZ, actions)
+    backup = make_backup(BLUEZ, selected)
     undo = (f"sudo systemctl stop bluetooth && sudo mv {BLUEZ} {BLUEZ}.before-undo-{int(time.time())} "
             f"&& sudo tar -xzf {backup} -C / && sudo systemctl start bluetooth")
     print(f"\nBackup: {backup}")
@@ -633,7 +669,7 @@ def sync(args):
             time.sleep(0.25)
         else:
             raise SyncError("bluetoothd did not stop; nothing changed")
-        for a in actions:
+        for a in selected:
             apply(a)
         if bluetoothd_running():
             print("Note: something started bluetoothd during the edit; restarting it so it loads the new keys.")
@@ -646,7 +682,7 @@ def sync(args):
     time.sleep(2)
 
     print()
-    for a in actions:
+    for a in selected:
         try:
             verify(a)  # still holds Windows' key after bluetoothd started
         except SyncError as e:
@@ -663,8 +699,7 @@ def sync(args):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
-    ap.add_argument("-y", "--yes", action="store_true", help="don't ask before applying")
+    ap.add_argument("--dry-run", action="store_true", help="list the devices and what would change, change nothing")
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--device", help="the Windows partition, e.g. /dev/nvme0n1p4 (default: find it)")
     src.add_argument("--hive", help="path to a Windows SYSTEM hive file (default: find it)")
