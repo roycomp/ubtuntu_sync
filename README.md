@@ -6,9 +6,10 @@ Ubuntu on a dual-boot PC without re-pairing every time you switch.
 When you pair a device, the computer and the device agree on secret keys. The
 device keeps only the most recent pairing for a computer, so whichever OS paired
 last is the only one it will connect to. Both OSes use the same Bluetooth
-adapter, so the fix is to give Ubuntu the keys Windows has. `ubtuntu_sync` reads them
-straight from the Windows partition and writes them into BlueZ, Ubuntu's
-Bluetooth stack. You never export or copy keys by hand.
+adapter, so the fix is to pair in Windows last and give Ubuntu the keys Windows
+has. `ubtuntu_sync` reads them straight from the Windows partition and writes
+them into BlueZ, Ubuntu's Bluetooth stack. You never export or copy keys by
+hand.
 
 Logitech devices (MX Master and others) also take a new Bluetooth address
 each time they pair (`…:AF` → `…:B0`), so Ubuntu's entry for the device is moved
@@ -41,6 +42,8 @@ to the address Windows paired with.
      2. Game Controller (AA:BB:CC:DD:EE:01): keys updated
           - long-term key replaced with Windows' key
 
+     If a device isn't listed, it may not have been paired in both systems in the right order: Ubuntu first, then Windows.
+
    Other devices:
      Keyboard (AA:BB:CC:DD:EE:02): not paired in Ubuntu, skipped
 
@@ -51,6 +54,9 @@ to the address Windows paired with.
 
    If you type something that isn't a listed number, it asks again and changes
    nothing.
+
+   A device is only listed if it was paired in both systems, Ubuntu first and
+   then Windows. If one is missing, pair it again in that order and rerun.
 
 4. Move or click the device. It now works in both systems.
 
@@ -69,15 +75,15 @@ packages.
 
 ### The Windows partition is only ever read
 
-- **If it isn't mounted** (the usual case), `ubtuntu_sync` mounts it itself, read-only,
-  through a loop device (`losetup --read-only`). It checks that the kernel
-  reports the loop device as read-only (`blockdev --getro`), and that the mount
-  itself is read-only, before reading anything. Any write to the partition is
-  then refused by the kernel, whatever the NTFS driver does. The partition is
-  unmounted and the loop device removed afterwards, including when something
-  fails.
-- **If it is already mounted**, for example because you opened it in Files, which
-  mounts read-write, every file and folder is opened with
+- **If it isn't mounted** (the usual case), `ubtuntu_sync` mounts it itself,
+  read-only, through a loop device (`losetup --read-only`). It checks that the
+  kernel reports the loop device as read-only (`blockdev --getro`), and that the
+  mount itself is read-only, before reading anything. Any write to the
+  partition is then refused by the kernel, whatever the NTFS driver does. The
+  partition is unmounted and the loop device removed afterwards, including when
+  something fails.
+- **If it is already mounted**, for example because you opened it in Files,
+  which mounts read-write, every file and folder is opened with
   `O_RDONLY | O_NOATIME`. That reads data without writing anything, not even an
   access time. You don't need to open the drive in Files at all. Leaving it
   unmounted lets `ubtuntu_sync` use the stricter path above.
@@ -116,17 +122,24 @@ sudo systemctl stop bluetooth && sudo mv /var/lib/bluetooth /var/lib/bluetooth.b
 
 ## How devices are matched
 
-For each Bluetooth LE device in the Windows registry, on an adapter Ubuntu also has:
+For each Bluetooth LE device in the Windows registry, on an adapter Ubuntu also
+has:
 
-- **Same address in Ubuntu:** its keys are updated. "Already in sync" if
-  nothing differs.
+- **Same address in Ubuntu:** listed, and its keys are updated if you pick it.
+  Shown as "already in sync" instead if nothing differs.
 - **Different address:** an Ubuntu entry with the same device name, a static
   random address, and an address at most 256 below Windows' is taken as the same
-  device. The closest one is moved to Windows' address. Older leftovers are
-  listed so you can remove them with `bluetoothctl remove`.
-- **Ubuntu's address is newer than Windows':** you paired in Ubuntu last.
-  `ubtuntu_sync` refuses and asks you to pair in Windows again.
-- **No match:** skipped.
+  device. It is listed, and if you pick it, the closest one is moved to Windows'
+  address. Older leftovers are reported afterwards so you can remove them with
+  `bluetoothctl remove`.
+- **Ubuntu's address is newer than Windows':** you paired in Ubuntu last. Not
+  listed; you are asked to pair in Windows again.
+- **No match:** not listed. It is shown under "Other devices" as not paired in
+  Ubuntu.
+
+Only devices from the first two cases that need changes get a number.
+Everything else appears under "Other devices" with the reason, so you can see
+why a device can't be synced.
 
 ## What gets written
 
@@ -150,12 +163,25 @@ The device name comes from `BTHPORT\Parameters\Devices\<device>\Name`.
 
 ## Limitations
 
-- Bluetooth LE only. Classic devices (most headphones and older keyboards) are
-  not handled.
-- If several Windows installs are found, the first one is used. Pass `--device`
-  to choose.
-- Pairing again in either OS gives the device new keys (and, for Logitech, a
-  new address). Repeat the three steps above.
+- **Keys only go from Windows to Ubuntu.** Copying the other way would mean
+  writing to the Windows partition, which this tool never does. So the order
+  matters: Ubuntu first, Windows last.
+- **For devices that keep the same address, it can't tell which system paired
+  last.** Only devices whose address changes with each pairing (Logitech) show
+  the order, and for those a newer Ubuntu pairing is refused. Most other
+  devices have one fixed address, so their keys look the same either way. Only
+  pick such a device if you paired it in Windows last. Otherwise Ubuntu's
+  working keys are replaced with out-of-date ones. The backup and undo command
+  get them back.
+- **Bluetooth LE only.** Classic devices (most headphones and older keyboards)
+  are not handled. A device that can do both, and was paired over classic
+  Bluetooth in Ubuntu but over LE in Windows, isn't recognised as such; don't
+  pick it.
+- **One Windows install.** If several are found, the first one is used. Pass
+  `--device` to choose.
+- **Re-pairing means syncing again.** Pairing again in either OS gives the
+  device new keys (and, for Logitech, a new address). Repeat the steps under
+  Usage.
 
 ## Tests
 

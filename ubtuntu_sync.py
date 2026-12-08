@@ -26,6 +26,8 @@ BACKUP_DIR = "/root/bluetooth-backups"
 HIVE_PATH = ("Windows", "System32", "config", "SYSTEM")
 MAX_GAP = 256  # how far a device's address may move between pairings and still match
 MAC_RE = re.compile(r"([0-9A-F]{2}:){5}[0-9A-F]{2}")
+NOT_LISTED_NOTE = ("If a device isn't listed, it may not have been paired in both systems in the right "
+                   "order: Ubuntu first, then Windows.")
 HEX12_RE = re.compile(r"[0-9a-fA-F]{12}")
 
 # Every file and directory on the Windows partition is opened with exactly these
@@ -636,12 +638,13 @@ def sync(args):
             print(f"  {number}. {a['label']}: {move}")
             for n in a["notes"]:
                 print(f"       - {n}")
+        print(f"\n  {NOT_LISTED_NOTE}")
     if messages:
         print("\nOther devices:" if actions else "")
         for m in messages:
             print(f"  {m}")
     if not actions:
-        print("\nNothing to sync.")
+        print(f"\nNothing to sync. {NOT_LISTED_NOTE}")
         return
     if args.dry_run:
         print("\nDry run: nothing changed.")

@@ -448,6 +448,8 @@ class SelectionTests(StoreCase):
         out, _, _, backups = self.run_sync(s, ["2"])
         self.assertIn("  1. MX Master 4 (C1:23:45:67:89:B0): C1:23:45:67:89:AF -> C1:23:45:67:89:B0", out)
         self.assertIn("  2. Game", out)
+        self.assertIn(ubtuntu_sync.NOT_LISTED_NOTE, out)
+        self.assertLess(out.index("  2. Game"), out.index(ubtuntu_sync.NOT_LISTED_NOTE))
         self.assertIn("Syncing: 2. Game", out)
         self.assertEqual(len(backups), 1)
         self.assertIn("Key=" + "0" * 32, s.read("AA:BB:CC:DD:EE:01"))  # chosen: now has Windows' key
@@ -467,6 +469,14 @@ class SelectionTests(StoreCase):
         self.assertEqual(backups, [])
         self.assertFalse(any("systemctl" in c.args[0] for c in run.call_args_list))
         self.assertEqual((s.read("C1:23:45:67:89:AF"), s.read("AA:BB:CC:DD:EE:01")), (MX_INFO, PAD_INFO))
+
+    def test_nothing_to_sync_explains_why(self):
+        s = self.store({})  # paired in Windows only
+        out, ask, _, backups = self.run_sync(s, AssertionError("should not ask"))
+        ask.assert_not_called()
+        self.assertIn(f"Nothing to sync. {ubtuntu_sync.NOT_LISTED_NOTE}", out)
+        self.assertIn("not paired in Ubuntu", out)
+        self.assertEqual(backups, [])
 
     def test_dry_run_lists_numbers_without_asking(self):
         s = self.store({"C1:23:45:67:89:AF": MX_INFO, "AA:BB:CC:DD:EE:01": PAD_INFO})
