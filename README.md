@@ -79,9 +79,11 @@ Options:
 
 | Option | What it does |
 |---|---|
-| `--dry-run` | List the devices and what would change, change nothing |
+| `--dry-run` | List the devices and what would change, change nothing. Also works with `--restore` |
 | `--device /dev/nvme0n1p4` | Use this partition as the Windows drive instead of searching |
 | `--hive PATH` | Read this `SYSTEM` registry file instead of finding one |
+| `--restore` | Put back one of the backups made before each change, picked from a list. See [Backups and restoring](#backups-and-restoring) |
+| `--restore PATH` | Put back this backup file |
 
 Needs Python 3, BlueZ, util-linux and sudo, all standard on Ubuntu. No extra
 packages.
@@ -136,22 +138,78 @@ would replace a working key with an out-of-date one.
   before writing.
 - Nothing changes until you pick devices by number, and only the devices you
   pick are changed. `--dry-run` never changes anything.
-- All of `/var/lib/bluetooth` is backed up to `/root/bluetooth-backups/` first.
-  The backup is checked to contain the files about to change before going on.
 - The Bluetooth service is stopped, and confirmed stopped, during the edit, so
-  it can't overwrite the changes. Files are written atomically, and the result
-  is checked again after the service restarts.
+  it can't overwrite the changes. It is restarted afterwards, even if something
+  fails.
+- All of `/var/lib/bluetooth` is backed up first, with the service stopped, and
+  the backup is checked to match it file for file before anything changes.
+- Files are written atomically, and the result is checked again after the
+  service restarts.
 - Only Bluetooth LE devices paired in both systems are touched. Everything else
   in the device's info file (name, services, connection settings) is kept.
 
-### Undo
+## Backups and restoring
 
-Every run prints its own undo command. It looks like this:
+Before every sync or restore, all of `/var/lib/bluetooth` is saved to
+`/var/backups/ubtuntu_sync/`, named by date and time and what came next, e.g.
+`bluetooth-20260115-093012-before-sync.tgz`. `/var/backups` is where Debian and
+Ubuntu keep system backups. Each backup holds the pairing keys for every device
+Ubuntu has paired, so the folder and files are readable by root only, like
+`/var/lib/bluetooth` itself. Nothing deletes them automatically. They are a few
+kilobytes each; remove old ones with `sudo rm` when you no longer need them.
+
+Every run ends with its own undo command:
 
 ```
-sudo systemctl stop bluetooth && sudo mv /var/lib/bluetooth /var/lib/bluetooth.before-undo-<time> \
-  && sudo tar -xzf /root/bluetooth-backups/bluetooth-<time>.tgz -C / && sudo systemctl start bluetooth
+/home/you/ubtuntu_sync/ubtuntu_sync.py --restore /var/backups/ubtuntu_sync/bluetooth-20260115-093012-before-sync.tgz
 ```
+
+To choose a backup from a list instead:
+
+```
+./ubtuntu_sync.py --restore
+```
+
+```
+Backups of Ubuntu's Bluetooth settings, newest first:
+
+  1. 2026-01-15 09:30:12, made before a sync
+     /var/backups/ubtuntu_sync/bluetooth-20260115-093012-before-sync.tgz
+  2. 2026-01-10 18:02:44, made before a sync
+     /var/backups/ubtuntu_sync/bluetooth-20260110-180244-before-sync.tgz
+
+Which backup should be restored? Enter its number, or press Enter to cancel: 1
+
+Backup: /var/backups/ubtuntu_sync/bluetooth-20260115-093012-before-sync.tgz
+  2026-01-15 09:30:12, made before a sync
+
+Restoring it will (nothing has been changed yet):
+  Put back, not in Ubuntu now:
+    - MX Master 4 (C1:23:45:67:89:AF)
+  Remove, not in the backup:
+    - MX Master 4 (C1:23:45:67:89:B0)
+  Other Bluetooth files that differ (caches, adapter settings): 2
+  Left as is, the same in both: 1 device
+
+The current settings are backed up first, so this can be undone with --restore too.
+
+Restore this backup? [y/N]
+```
+
+A restore puts back the whole of `/var/lib/bluetooth` as it was in the backup.
+That includes devices paired or removed since then.
+
+- Only backups that are plain copies of `/var/lib/bluetooth` are accepted.
+  Anything with a path outside it, a link, or a special file is refused before
+  anything changes.
+- The current settings are backed up first, so a restore can be undone with
+  `--restore` as well.
+- The restored copy is written next to `/var/lib/bluetooth` and checked. With
+  the Bluetooth service stopped, it then replaces the folder in one rename, so a
+  failure leaves the current settings as they were.
+- Backups from earlier versions of this tool, in `/root/bluetooth-backups/`, are
+  listed too. Any other backup of `/var/lib/bluetooth` made with
+  `tar -czf FILE -C / var/lib/bluetooth` can be restored with `--restore FILE`.
 
 ## How devices are matched
 
@@ -205,8 +263,7 @@ The device name comes from `BTHPORT\Parameters\Devices\<device>\Name`.
   the order, and for those a newer Ubuntu pairing is refused. Most other
   devices have one fixed address, so their keys look the same either way. Only
   pick such a device if you paired it in Windows last. Otherwise Ubuntu's
-  working keys are replaced with out-of-date ones. The backup and undo command
-  get them back.
+  working keys are replaced with out-of-date ones. `--restore` gets them back.
 - **Bluetooth LE only.** Classic devices (most headphones and older keyboards)
   are not handled. A device that can do both, and was paired over classic
   Bluetooth in Ubuntu but over LE in Windows, isn't recognised as such; don't

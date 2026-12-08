@@ -5,6 +5,7 @@ Workflow: pair the device in Ubuntu, then in Windows, Restart into Ubuntu, then 
 
     ./ubtuntu_sync.py             list the devices, pick which to sync by number, apply
     ./ubtuntu_sync.py --dry-run   only list the devices and what would change
+    ./ubtuntu_sync.py --restore   put back one of the backups made before each change
 
 The Windows partition is only ever read; see README.md for how that is enforced.
 """
@@ -13,6 +14,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -20,9 +22,11 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 
 BLUEZ = "/var/lib/bluetooth"
-BACKUP_DIR = "/root/bluetooth-backups"
+BACKUP_DIR = "/var/backups/ubtuntu_sync"
+OLD_BACKUP_DIRS = ("/root/bluetooth-backups",)  # used by earlier versions; still offered by --restore
 HIVE_PATH = ("Windows", "System32", "config", "SYSTEM")
 MAX_GAP = 256  # how far a device's address may move between pairings and still match
 MAC_RE = re.compile(r"([0-9A-F]{2}:){5}[0-9A-F]{2}")
@@ -602,30 +606,217 @@ def verify(action):
         raise SyncError(f"{path} doesn't hold Windows' key after writing it")
 
 
-def make_backup(root, actions):
-    """Back up the whole BlueZ store and check the files about to change are in it."""
+# --- Backups ---------------------------------------------------------------------
+
+ARC_ROOT = "var/lib/bluetooth"  # where the files sit inside a backup
+BACKUP_NAME_RE = re.compile(r"bluetooth-(\d{8})-(\d{6})(?:-([a-z0-9-]+))?\.tgz")
+MAX_BACKUP_BYTES = 64 << 20  # far more than any real Bluetooth store
+
+
+def snapshot(root):
+    """{relative path: file bytes, or None for a folder} for everything under root."""
+    entries = {"": None}
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        prefix = "" if rel == "." else rel + "/"
+        for name in dirnames + filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path) or not (os.path.isdir(path) or os.path.isfile(path)):
+                raise SyncError(f"{path} isn't a plain file or folder; not touching {root}")
+            if os.path.isdir(path):
+                entries[prefix + name] = None
+            else:
+                with open(path, "rb") as f:
+                    entries[prefix + name] = f.read()
+    return entries
+
+
+def read_backup(path):
+    """Read a backup into {relative path: bytes, or None for a folder}. Refuses
+    anything that isn't a plain copy of /var/lib/bluetooth: no paths outside it,
+    no links, devices or other special files."""
+    entries, total = {"": None}, 0
+    try:
+        with tarfile.open(path, "r:gz") as t:
+            for m in t:
+                name = m.name.rstrip("/")
+                if name != ARC_ROOT and not name.startswith(ARC_ROOT + "/"):
+                    raise SyncError(f"{path} holds {name!r}, which is outside {ARC_ROOT}; not using it")
+                rel = name[len(ARC_ROOT) + 1:]
+                parts = rel.split("/") if rel else []
+                if any(p in ("", ".", "..") for p in parts):
+                    raise SyncError(f"{path} holds an unsafe path {name!r}; not using it")
+                if not (m.isdir() or (m.isfile() and rel)):
+                    raise SyncError(f"{path} holds {name!r}, which isn't a plain file or folder; not using it")
+                for i in range(1, len(parts)):
+                    entries.setdefault("/".join(parts[:i]), None)
+                if m.isdir():
+                    entries[rel] = None
+                else:
+                    total += m.size
+                    if total > MAX_BACKUP_BYTES:
+                        raise SyncError(f"{path} is far larger than a Bluetooth backup; not using it")
+                    entries[rel] = t.extractfile(m).read()
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+        raise SyncError(f"{path} isn't a readable backup ({e})") from e
+    for rel in entries:
+        if rel and entries.get(rel.rpartition("/")[0], b"") is not None:
+            raise SyncError(f"{path} uses {rel.rpartition('/')[0]!r} as both a file and a folder; not using it")
+    return entries
+
+
+def make_backup(root, reason):
+    """Back up the whole Bluetooth store into BACKUP_DIR and check the copy
+    matches every file exactly. Call it with bluetoothd stopped, so nothing
+    changes underneath."""
     os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
     os.chmod(BACKUP_DIR, 0o700)
-    path = os.path.join(BACKUP_DIR, time.strftime("bluetooth-%Y%m%d-%H%M%S.tgz"))
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-    with os.fdopen(fd, "wb") as f, tarfile.open(fileobj=f, mode="w:gz") as t:
-        t.add(root, arcname="var/lib/bluetooth")
-    with tarfile.open(path, "r:gz") as t:
-        for a in actions:
-            rel = os.path.relpath(os.path.join(a["adir"], a["src"], "info"), root)
-            member = t.extractfile(f"var/lib/bluetooth/{rel}")
-            with open(os.path.join(root, rel), "rb") as f:
-                current = f.read()
-            if member is None or member.read() != current:
-                raise SyncError(f"backup check failed for {rel}; nothing changed")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for n in range(1, 100):
+        suffix = "" if n == 1 else f"-{n}"
+        path = os.path.join(BACKUP_DIR, f"bluetooth-{stamp}-{reason}{suffix}.tgz")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise SyncError(f"couldn't pick a new backup name in {BACKUP_DIR}")
+    with os.fdopen(fd, "wb") as f:
+        with tarfile.open(fileobj=f, mode="w:gz") as t:
+            t.add(root, arcname=ARC_ROOT)
+        f.flush()
+        os.fsync(f.fileno())
+    if read_backup(path) != snapshot(root):
+        raise SyncError(f"the backup {path} doesn't match {root}; nothing was changed")
     return path
 
+
+def list_backups():
+    """Backups in BACKUP_DIR and the old location, newest first."""
+    found = []
+    for folder in (BACKUP_DIR, *OLD_BACKUP_DIRS):
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if BACKUP_NAME_RE.fullmatch(name) and os.path.isfile(path) and not os.path.islink(path):
+                found.append(path)
+    return sorted(found, key=lambda p: BACKUP_NAME_RE.fullmatch(os.path.basename(p)).group(1, 2) + (p,),
+                  reverse=True)
+
+
+def describe_backup(path):
+    m = BACKUP_NAME_RE.fullmatch(os.path.basename(path))
+    if not m:
+        return path
+    day, clock, reason = m.groups()
+    why = "made before a restore" if (reason or "").startswith("before-restore") else "made before a sync"
+    where = "" if os.path.dirname(path) == BACKUP_DIR else f", in the old location {os.path.dirname(path)}"
+    return f"{day[:4]}-{day[4:6]}-{day[6:]} {clock[:2]}:{clock[2:4]}:{clock[4:]}, {why}{where}"
+
+
+def devices_in(entries):
+    """{(adapter, address): "Name (address)"} for the devices in a snapshot."""
+    out = {}
+    for rel, data in entries.items():
+        parts = rel.split("/")
+        if (len(parts) == 3 and parts[2] == "info" and data is not None
+                and MAC_RE.fullmatch(parts[0]) and MAC_RE.fullmatch(parts[1])):
+            m = re.search(rb"^Name=(.*)$", data, re.M)
+            name = printable(m.group(1).decode("utf-8", "replace").strip()) if m else "unnamed device"
+            out[(parts[0], parts[1])] = f"{name} ({parts[1]})"
+    return out
+
+
+def compare(current, backup):
+    """What restoring backup over current would do, device by device."""
+    cur, bak = devices_in(current), devices_in(backup)
+
+    def under(entries, folder):
+        return {k: v for k, v in entries.items() if k == folder or k.startswith(folder + "/")}
+
+    differs = {k for k in set(cur) & set(bak) if under(current, "/".join(k)) != under(backup, "/".join(k))}
+    folders = ["/".join(k) for k in set(cur) | set(bak)]
+    missing = object()
+    other = [k for k in set(current) | set(backup)
+             if not any(k == f or k.startswith(f + "/") for f in folders)
+             and current.get(k, missing) != backup.get(k, missing)]
+    return {"put_back": [bak[k] for k in sorted(set(bak) - set(cur))],
+            "remove": [cur[k] for k in sorted(set(cur) - set(bak))],
+            "changed": [bak[k] for k in sorted(differs)],
+            "same": len(set(cur) & set(bak)) - len(differs),
+            "other": len(other)}
+
+
+def replace_store(entries):
+    """Swap the Bluetooth store for a fresh copy of entries, in one rename.
+    Call it with bluetoothd stopped."""
+    tmp = tempfile.mkdtemp(prefix=".ubtuntu_sync-restore-", dir=os.path.dirname(BLUEZ))
+    try:
+        new = os.path.join(tmp, "new")
+        try:
+            for rel in sorted(entries):  # a folder sorts before everything inside it
+                dest = os.path.join(new, rel) if rel else new
+                if entries[rel] is None:
+                    os.mkdir(dest, 0o700)
+                    os.chmod(dest, 0o700)
+                else:
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+                    with os.fdopen(os.open(dest, flags, 0o600), "wb") as f:
+                        f.write(entries[rel])
+                        f.flush()
+                        os.fsync(f.fileno())
+        except OSError as e:
+            raise SyncError(f"couldn't write the restored copy ({e}); nothing was changed") from e
+        if snapshot(new) != entries:
+            raise SyncError("the restored copy doesn't match the backup; nothing was changed")
+        old = os.path.join(tmp, "old")
+        try:
+            os.rename(BLUEZ, old)
+        except OSError as e:
+            raise SyncError(f"couldn't move the current settings aside ({e}); nothing was changed") from e
+        try:
+            os.rename(new, BLUEZ)
+        except OSError as e:
+            os.rename(old, BLUEZ)
+            raise SyncError(f"couldn't put the restored settings in place ({e}); the current settings "
+                            "were kept") from e
+    finally:
+        if os.path.isdir(BLUEZ):
+            shutil.rmtree(tmp)  # the unused copy, or the replaced settings (saved in the backup made first)
+        else:
+            print(f"\n{BLUEZ} is missing; the previous settings are in {tmp}/old", file=sys.stderr)
+
+
+# --- Bluetooth service -------------------------------------------------------------
 
 def bluetoothd_running():
     return run(["pgrep", "-x", "bluetoothd"], check=False).returncode == 0
 
 
-# --- Choosing devices ------------------------------------------------------------
+@contextlib.contextmanager
+def bluetooth_stopped():
+    """Stop the Bluetooth service for the duration, so it can't overwrite the
+    edits, and restart it afterwards even if something fails."""
+    run(["systemctl", "stop", "bluetooth"])
+    try:
+        for _ in range(40):
+            if not bluetoothd_running():
+                break
+            time.sleep(0.25)
+        else:
+            raise SyncError("bluetoothd did not stop; nothing was changed")
+        yield
+        if bluetoothd_running():
+            print("Note: something started bluetoothd during the edit; restarting it so it loads the changes.")
+    finally:
+        run(["systemctl", "restart", "bluetooth"], check=False)
+
+
+# --- Asking the user ---------------------------------------------------------------
 
 def parse_selection(text, count):
     """Turn "1 3" into [0, 2]. An empty answer picks nothing; anything that
@@ -654,6 +845,39 @@ def choose(actions, ask=None):
             return [actions[i] for i in parse_selection(text, len(actions))]
         except ValueError as e:
             print(f"  {e}. Nothing was changed; try again.")
+
+
+def choose_one(count, prompt, ask=None):
+    """Ask for exactly one of the numbers 1..count. Returns its index, or None to cancel."""
+    ask = ask or input
+    while True:
+        try:
+            text = ask(prompt)
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+        try:
+            picked = parse_selection(text, count)
+        except ValueError as e:
+            print(f"  {e}. Nothing was changed; try again.")
+            continue
+        if len(picked) > 1:
+            print("  Pick just one number. Nothing was changed; try again.")
+            continue
+        return picked[0] if picked else None
+
+
+def confirm(prompt, ask=None):
+    ask = ask or input
+    try:
+        return ask(prompt).strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def script_path():
+    return os.path.abspath(__file__)
 
 
 # --- Main ------------------------------------------------------------------------
@@ -698,31 +922,16 @@ def sync(args):
         return
     print("\nSyncing: " + ", ".join(f"{actions.index(a) + 1}. {a['label']}" for a in selected))
 
-    backup = make_backup(BLUEZ, selected)
-    undo = (f"sudo systemctl stop bluetooth && sudo mv {BLUEZ} {BLUEZ}.before-undo-{int(time.time())} "
-            f"&& sudo tar -xzf {backup} -C / && sudo systemctl start bluetooth")
-    print(f"\nBackup: {backup}")
-
-    stopped = False
-    try:
-        run(["systemctl", "stop", "bluetooth"])
-        stopped = True
-        for _ in range(40):
-            if not bluetoothd_running():
-                break
-            time.sleep(0.25)
-        else:
-            raise SyncError("bluetoothd did not stop; nothing changed")
-        for a in selected:
-            apply(a)
-        if bluetoothd_running():
-            print("Note: something started bluetoothd during the edit; restarting it so it loads the new keys.")
-    except BaseException:
-        print(f"\nStopped part-way. To restore the previous state:\n  {undo}", file=sys.stderr)
-        raise
-    finally:
-        if stopped:
-            run(["systemctl", "restart", "bluetooth"], check=False)
+    with bluetooth_stopped():
+        backup = make_backup(BLUEZ, "before-sync")
+        undo = f"{script_path()} --restore {backup}"
+        print(f"\nBackup of the settings before this sync: {backup}")
+        try:
+            for a in selected:
+                apply(a)
+        except BaseException:
+            print(f"\nStopped part-way. To put back the settings from before this run:\n  {undo}", file=sys.stderr)
+            raise
     time.sleep(2)
 
     print()
@@ -730,7 +939,7 @@ def sync(args):
         try:
             verify(a)  # still holds Windows' key after bluetoothd started
         except SyncError as e:
-            raise SyncError(f"{e}\nTo restore the previous state:\n  {undo}") from e
+            raise SyncError(f"{e}\nTo put back the settings from before this run:\n  {undo}") from e
         out = run(["bluetoothctl", "info", a["dst"]], check=False).stdout
         state = ", ".join(l.strip() for l in out.splitlines() if re.match(r"\s+(Paired|Bonded|Connected):", l))
         print(f"  {a['label']}: {state or 'not loaded - check journalctl -u bluetooth'}")
@@ -741,18 +950,84 @@ def sync(args):
     print(f"To undo: {undo}")
 
 
+def restore(args):
+    if not os.path.isdir(BLUEZ):
+        raise SyncError(f"{BLUEZ} not found; is BlueZ installed?")
+    if args.restore:
+        path = os.path.abspath(args.restore)
+    else:
+        backups = list_backups()
+        if not backups:
+            raise SyncError(f"no backups found in {BACKUP_DIR}")
+        print("Backups of Ubuntu's Bluetooth settings, newest first:\n")
+        for number, p in enumerate(backups, 1):
+            print(f"  {number}. {describe_backup(p)}")
+            print(f"     {p}")
+        if not sys.stdin.isatty():
+            raise SyncError("run this in a terminal to choose a backup, or give its path: --restore PATH")
+        index = choose_one(len(backups), "\nWhich backup should be restored? Enter its number, "
+                                         "or press Enter to cancel: ")
+        if index is None:
+            print("Nothing changed.")
+            return
+        path = backups[index]
+
+    entries = read_backup(path)
+    current = snapshot(BLUEZ)
+    print(f"\nBackup: {path}")
+    if describe_backup(path) != path:
+        print(f"  {describe_backup(path)}")
+    if entries == current:
+        print("\nThis backup matches the current settings exactly; nothing to restore.")
+        return
+    diff = compare(current, entries)
+    print("\nRestoring it will (nothing has been changed yet):")
+    for title, items in (("Put back, not in Ubuntu now", diff["put_back"]),
+                         ("Remove, not in the backup", diff["remove"]),
+                         ("Change back to the backup's settings", diff["changed"])):
+        if items:
+            print(f"  {title}:")
+            for item in items:
+                print(f"    - {item}")
+    if diff["other"]:
+        print(f"  Other Bluetooth files that differ (caches, adapter settings): {diff['other']}")
+    if diff["same"]:
+        print(f"  Left as is, the same in both: {diff['same']} device{'' if diff['same'] == 1 else 's'}")
+    print("\nThe current settings are backed up first, so this can be undone with --restore too.")
+    if args.dry_run:
+        print("\nDry run: nothing changed.")
+        return
+    if not sys.stdin.isatty():
+        raise SyncError("run this in a terminal to confirm the restore")
+    if not confirm("\nRestore this backup? [y/N] "):
+        print("Nothing changed.")
+        return
+
+    with bluetooth_stopped():
+        before = make_backup(BLUEZ, "before-restore")
+        print(f"\nBackup of the settings before this restore: {before}")
+        replace_store(entries)
+    time.sleep(2)
+    print("\nDone. Ubuntu's Bluetooth settings now match the backup.")
+    print(f"To undo: {script_path()} --restore {before}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dry-run", action="store_true", help="list the devices and what would change, change nothing")
+    ap.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
+    ap.add_argument("--restore", nargs="?", const="", metavar="BACKUP",
+                    help="put back a backup of Ubuntu's Bluetooth settings: pick one from a list, or give its path")
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--device", help="the Windows partition, e.g. /dev/nvme0n1p4 (default: find it)")
     src.add_argument("--hive", help="path to a Windows SYSTEM hive file (default: find it)")
     args = ap.parse_args(argv)
+    if args.restore is not None and (args.device or args.hive):
+        ap.error("--restore doesn't read Windows, so it can't be combined with --device or --hive")
 
     if os.geteuid() != 0:
         os.execvp("sudo", ["sudo", sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
     try:
-        sync(args)
+        restore(args) if args.restore is not None else sync(args)
     except SyncError as e:
         sys.exit(f"\nStopped: {e}")
 

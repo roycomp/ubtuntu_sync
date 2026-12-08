@@ -8,7 +8,9 @@ import contextlib
 import copy
 import io
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -429,16 +431,90 @@ class PlanTests(StoreCase):
 
 
 class BackupTests(StoreCase):
-    def test_backup_contains_the_files_about_to_change(self):
+    def tmpdir(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        return d.name
+
+    def tgz(self, members):
+        """A backup file holding exactly the given (name, type, data) members."""
+        path = os.path.join(self.tmpdir(), "b.tgz")
+        with tarfile.open(path, "w:gz") as t:
+            for name, kind, data in members:
+                ti = tarfile.TarInfo(name)
+                ti.type = kind
+                if kind == tarfile.SYMTYPE or kind == tarfile.LNKTYPE:
+                    ti.linkname = "/etc/shadow"
+                ti.size = len(data)
+                t.addfile(ti, io.BytesIO(data) if data else None)
+        return path
+
+    def test_backup_is_an_exact_root_only_copy(self):
         s = self.store({"C1:23:45:67:89:AF": MX_INFO})
-        win, _ = ubtuntu_sync.read_windows(windows_hive())
-        actions, _ = ubtuntu_sync.plan(s.root, win)
-        with tempfile.TemporaryDirectory() as backups, mock.patch.object(ubtuntu_sync, "BACKUP_DIR", backups):
-            path = ubtuntu_sync.make_backup(s.root, actions)
-            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
-            with tarfile.open(path) as t:
-                member = t.extractfile(f"var/lib/bluetooth/{ADAPTER}/C1:23:45:67:89:AF/info")
-                self.assertEqual(member.read().decode(), MX_INFO)
+        backups = self.tmpdir()
+        with mock.patch.object(ubtuntu_sync, "BACKUP_DIR", backups):
+            path = ubtuntu_sync.make_backup(s.root, "before-sync")
+        self.assertRegex(os.path.basename(path), r"^bluetooth-\d{8}-\d{6}-before-sync\.tgz$")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(backups).st_mode & 0o777, 0o700)
+        entries = ubtuntu_sync.read_backup(path)
+        self.assertEqual(entries, ubtuntu_sync.snapshot(s.root))
+        self.assertEqual(entries[f"{ADAPTER}/C1:23:45:67:89:AF/info"].decode(), MX_INFO)
+
+    def test_backup_names_never_clash(self):
+        s = self.store({})
+        backups = self.tmpdir()
+        with mock.patch.object(ubtuntu_sync, "BACKUP_DIR", backups), \
+                mock.patch.object(ubtuntu_sync.time, "strftime", return_value="20260101-120000"):
+            paths = [ubtuntu_sync.make_backup(s.root, "before-sync") for _ in range(3)]
+        self.assertEqual([os.path.basename(p) for p in paths],
+                         ["bluetooth-20260101-120000-before-sync.tgz", "bluetooth-20260101-120000-before-sync-2.tgz",
+                          "bluetooth-20260101-120000-before-sync-3.tgz"])
+
+    def test_refuses_anything_but_a_plain_copy_of_the_store(self):
+        root, R, D = "var/lib/bluetooth", tarfile.REGTYPE, tarfile.DIRTYPE
+        bad = {
+            "outside": [(root, D, b""), ("etc/passwd", R, b"x")],
+            "absolute": [("/var/lib/bluetooth/a", R, b"x")],
+            "lookalike": [("var/lib/bluetoothX/a", R, b"x")],
+            "dot-dot": [(root + "/../../../etc/x", R, b"x")],
+            "symlink": [(root + "/a", tarfile.SYMTYPE, b"")],
+            "hard link": [(root + "/a", tarfile.LNKTYPE, b"")],
+            "device": [(root + "/a", tarfile.CHRTYPE, b"")],
+            "fifo": [(root + "/a", tarfile.FIFOTYPE, b"")],
+            "root as a file": [(root, R, b"x")],
+            "file and folder": [(root + "/a", R, b"x"), (root + "/a/b", R, b"y")],
+        }
+        for what, members in bad.items():
+            with self.subTest(what), self.assertRaises(ubtuntu_sync.SyncError):
+                ubtuntu_sync.read_backup(self.tgz(members))
+        garbage = os.path.join(self.tmpdir(), "garbage.tgz")
+        with open(garbage, "wb") as f:
+            f.write(b"not a backup")
+        for path in (garbage, os.path.join(self.tmpdir(), "missing.tgz")):
+            with self.assertRaises(ubtuntu_sync.SyncError):
+                ubtuntu_sync.read_backup(path)
+        with mock.patch.object(ubtuntu_sync, "MAX_BACKUP_BYTES", 10), self.assertRaises(ubtuntu_sync.SyncError):
+            ubtuntu_sync.read_backup(self.tgz([(root + "/a", R, b"x" * 11)]))
+
+    def test_lists_backups_newest_first_including_the_old_location(self):
+        new, old = self.tmpdir(), self.tmpdir()
+        for folder, name in ((new, "bluetooth-20260301-090000-before-sync.tgz"),
+                             (new, "bluetooth-20260302-090000-before-restore.tgz"),
+                             (old, "bluetooth-20260201-090000.tgz"),
+                             (new, "notes.txt"), (old, "bluetooth-latest.tgz")):
+            open(os.path.join(folder, name), "wb").close()
+        os.symlink(os.path.join(old, "bluetooth-20260201-090000.tgz"),
+                   os.path.join(new, "bluetooth-20260401-090000-before-sync.tgz"))
+        with mock.patch.multiple(ubtuntu_sync, BACKUP_DIR=new, OLD_BACKUP_DIRS=(old, "/nonexistent")):
+            found = ubtuntu_sync.list_backups()
+            described = [ubtuntu_sync.describe_backup(p) for p in found]
+        self.assertEqual([os.path.basename(p) for p in found],
+                         ["bluetooth-20260302-090000-before-restore.tgz", "bluetooth-20260301-090000-before-sync.tgz",
+                          "bluetooth-20260201-090000.tgz"])
+        self.assertEqual(described, ["2026-03-02 09:00:00, made before a restore",
+                                     "2026-03-01 09:00:00, made before a sync",
+                                     f"2026-02-01 09:00:00, made before a sync, in the old location {old}"])
 
 
 PAD_INFO = ("[General]\nName=Game Pad\nAddressType=public\nSupportedTechnologies=LE;\n\n[LongTermKey]\n"
@@ -497,6 +573,8 @@ class SelectionTests(StoreCase):
         self.assertLess(out.index("  2. Game"), out.index(ubtuntu_sync.NOT_LISTED_NOTE))
         self.assertIn("Syncing: 2. Game", out)
         self.assertEqual(len(backups), 1)
+        self.assertRegex(backups[0], r"-before-sync\.tgz$")
+        self.assertIn(f"To undo: {ubtuntu_sync.script_path()} --restore ", out)
         self.assertIn("Key=" + "0" * 32, s.read("AA:BB:CC:DD:EE:01"))  # chosen: now has Windows' key
         self.assertEqual(s.read("C1:23:45:67:89:AF"), MX_INFO)  # not chosen: untouched and not moved
         self.assertNotIn("C1:23:45:67:89:B0", s.entries())
@@ -531,6 +609,128 @@ class SelectionTests(StoreCase):
         self.assertIn("Dry run: nothing changed.", out)
         self.assertEqual(backups, [])
         self.assertEqual((s.read("C1:23:45:67:89:AF"), s.read("AA:BB:CC:DD:EE:01")), (MX_INFO, PAD_INFO))
+
+
+class RestoreTests(StoreCase):
+    def setUp(self):
+        self.backups = tempfile.TemporaryDirectory()
+        self.addCleanup(self.backups.cleanup)
+        self.s = self.store({"C1:23:45:67:89:AF": MX_INFO, "AA:BB:CC:DD:EE:01": PAD_INFO})
+        with mock.patch.object(ubtuntu_sync, "BACKUP_DIR", self.backups.name):
+            self.first = ubtuntu_sync.make_backup(self.s.root, "before-sync")
+        # then sync the mouse, as a real run would
+        actions, _ = ubtuntu_sync.plan(self.s.root, ubtuntu_sync.read_windows(windows_hive())[0])
+        ubtuntu_sync.apply(next(a for a in actions if a["dst"] == "C1:23:45:67:89:B0"))
+        self.synced = ubtuntu_sync.snapshot(self.s.root)
+
+    def run_restore(self, which, answers, dry_run=False):
+        run = mock.Mock(return_value=mock.Mock(returncode=1, stdout="", stderr=""))  # pgrep: not running
+        out = io.StringIO()
+        with mock.patch.multiple(ubtuntu_sync, BLUEZ=self.s.root, BACKUP_DIR=self.backups.name,
+                                 OLD_BACKUP_DIRS=(), run=run), \
+                mock.patch.object(ubtuntu_sync.time, "sleep"), \
+                mock.patch.object(ubtuntu_sync.sys, "stdin", mock.Mock(isatty=lambda: True)), \
+                mock.patch("builtins.input", side_effect=answers) as ask, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            ubtuntu_sync.restore(argparse.Namespace(restore=which, dry_run=dry_run))
+        return out.getvalue(), ask, [c.args[0] for c in run.call_args_list if c.args[0][0] == "systemctl"]
+
+    def backups_made(self):
+        return sorted(os.listdir(self.backups.name))
+
+    def leftovers(self):
+        return [e for e in os.listdir(os.path.dirname(self.s.root)) if e.startswith(".ubtuntu_sync-restore-")]
+
+    def test_restore_puts_everything_back_and_can_be_undone(self):
+        out, _, systemctl = self.run_restore("", ["1", "y"])
+        self.assertIn("Restoring it will (nothing has been changed yet):\n"
+                      "  Put back, not in Ubuntu now:\n    - MX Master 4 (C1:23:45:67:89:AF)\n"
+                      "  Remove, not in the backup:\n    - MX Master 4 (C1:23:45:67:89:B0)\n", out)
+        self.assertIn("Left as is, the same in both: 1 device\n", out)
+        self.assertEqual(ubtuntu_sync.snapshot(self.s.root), ubtuntu_sync.read_backup(self.first))
+        self.assertEqual(self.s.entries(), ["AA:BB:CC:DD:EE:01", "C1:23:45:67:89:AF"])
+        self.assertEqual(self.s.read("C1:23:45:67:89:AF"), MX_INFO)
+        self.assertEqual(os.stat(self.s.root).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(os.path.join(self.s.adir, "C1:23:45:67:89:AF", "info")).st_mode & 0o777, 0o600)
+        self.assertEqual(systemctl, [["systemctl", "stop", "bluetooth"], ["systemctl", "restart", "bluetooth"]])
+        self.assertEqual(self.leftovers(), [])
+        # the settings it replaced were backed up first, and the undo command puts them back
+        before = os.path.join(self.backups.name, next(b for b in self.backups_made() if "before-restore" in b))
+        self.assertEqual(ubtuntu_sync.read_backup(before), self.synced)
+        self.assertIn(f"To undo: {ubtuntu_sync.script_path()} --restore {before}", out)
+        self.run_restore(before, ["y"])
+        self.assertEqual(ubtuntu_sync.snapshot(self.s.root), self.synced)
+
+    def test_cancel_decline_and_dry_run_change_nothing(self):
+        for answers, dry_run in ((["", AssertionError("should not ask")], False), ((["1", "n"]), False),
+                                 (["1", EOFError()], False), (["1", AssertionError("should not ask")], True)):
+            with self.subTest(answers=answers, dry_run=dry_run):
+                out, _, systemctl = self.run_restore("", answers, dry_run)
+                self.assertIn("Dry run: nothing changed." if dry_run else "Nothing changed.", out)
+                self.assertEqual(systemctl, [])
+                self.assertEqual(ubtuntu_sync.snapshot(self.s.root), self.synced)
+                self.assertEqual(len(self.backups_made()), 1)
+
+    def test_asks_again_for_more_than_one_or_a_bad_number(self):
+        out, ask, _ = self.run_restore("", ["1 1 2", "2", "1", "n"])
+        self.assertEqual(ask.call_count, 4)
+        self.assertEqual(out.count("try again"), 2)
+
+    def test_identical_backup_has_nothing_to_restore(self):
+        with mock.patch.object(ubtuntu_sync, "BACKUP_DIR", self.backups.name):
+            now = ubtuntu_sync.make_backup(self.s.root, "before-sync")
+        out, ask, systemctl = self.run_restore(now, AssertionError("should not ask"))
+        self.assertIn("matches the current settings exactly; nothing to restore", out)
+        self.assertEqual(systemctl, [])
+
+    def test_unsafe_backup_is_refused_before_anything_changes(self):
+        bad = os.path.join(self.backups.name, "bad.tgz")
+        with tarfile.open(bad, "w:gz") as t:
+            ti = tarfile.TarInfo("var/lib/bluetooth/../../../etc/cron.d/x")
+            t.addfile(ti)
+        with self.assertRaises(ubtuntu_sync.SyncError):
+            self.run_restore(bad, AssertionError("should not ask"))
+        self.assertEqual(ubtuntu_sync.snapshot(self.s.root), self.synced)
+
+    def test_failed_swap_keeps_the_current_settings(self):
+        real_rename, calls = os.rename, []
+
+        def flaky(src, dst):
+            calls.append(src)
+            if len(calls) == 2:  # moving the restored copy into place
+                raise OSError("simulated failure")
+            return real_rename(src, dst)
+
+        with mock.patch.object(ubtuntu_sync.os, "rename", flaky), self.assertRaises(ubtuntu_sync.SyncError):
+            self.run_restore(self.first, ["y"])
+        self.assertEqual(ubtuntu_sync.snapshot(self.s.root), self.synced)
+        self.assertEqual(self.leftovers(), [])
+
+    @unittest.skipUnless(shutil.which("tar"), "needs GNU tar")
+    def test_restores_a_backup_made_with_the_tar_command(self):
+        staging = tempfile.TemporaryDirectory()
+        self.addCleanup(staging.cleanup)
+        shutil.copytree(self.s.root, os.path.join(staging.name, "var/lib/bluetooth"))
+        made = os.path.join(staging.name, "by-hand.tgz")
+        subprocess.run(["tar", "-czf", made, "-C", staging.name, "var/lib/bluetooth"], check=True)
+        before = ubtuntu_sync.snapshot(self.s.root)
+        self.assertEqual(ubtuntu_sync.read_backup(made), before)
+
+
+class MainTests(unittest.TestCase):
+    def test_options_pick_sync_or_restore(self):
+        with mock.patch.object(ubtuntu_sync.os, "geteuid", return_value=0), \
+                mock.patch.multiple(ubtuntu_sync, sync=mock.DEFAULT, restore=mock.DEFAULT) as m:
+            ubtuntu_sync.main(["--restore"])
+            self.assertEqual(m["restore"].call_args.args[0].restore, "")
+            ubtuntu_sync.main(["--restore", "x.tgz", "--dry-run"])
+            args = m["restore"].call_args.args[0]
+            self.assertEqual((args.restore, args.dry_run), ("x.tgz", True))
+            m["sync"].assert_not_called()
+            ubtuntu_sync.main(["--dry-run"])
+            self.assertIsNone(m["sync"].call_args.args[0].restore)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ubtuntu_sync.main(["--restore", "--device", "/dev/sda1"])
 
 
 if __name__ == "__main__":
