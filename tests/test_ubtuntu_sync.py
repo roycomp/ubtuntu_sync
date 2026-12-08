@@ -326,9 +326,50 @@ class PlanTests(StoreCase):
         for irk in (IRK, IRK[::-1]):
             s = self.store({"C1:23:45:67:89:AF": MX_INFO.replace("1" * 32, irk.hex().upper())})
             (action,), _ = self.plan(s)
-            self.assertNotIn("identity resolving key replaced with Windows' key", action["notes"])
+            self.assertIn("identity resolving key: matches Windows'", action["same"])
+            self.assertFalse(any(c.startswith("identity resolving key") for c in action["changes"]))
             ubtuntu_sync.apply(action)
             self.assertIn(f"Key={irk.hex().upper()}", s.read("C1:23:45:67:89:B0"))
+
+    def changes_and_same(self, info_text, addr="C1:23:45:67:89:B0"):
+        s = self.store({addr: info_text})
+        actions, messages = self.plan(s)
+        mine = [a for a in actions if a["dst"] == addr]
+        return (mine[0]["changes"], mine[0]["same"]) if mine else (messages, None)
+
+    def test_reports_ubuntus_own_layout_clearly(self):
+        # How Ubuntu itself stores a Secure Connections key after pairing
+        native = MX_INFO.replace("[LongTermKey]", "[PeripheralLongTermKey]") + \
+            "\n[SlaveLongTermKey]\nKey=22222222222222222222222222222222\nAuthenticated=2\nEncSize=16\nEDiv=0\nRand=0\n"
+        native = native.replace("1" * 32, IRK.hex().upper())
+        changes, same = self.changes_and_same(native)
+        self.assertEqual(changes, [
+            "long-term key: add Windows' key in a new [LongTermKey] section "
+            "(Authenticated 2, EncSize 16, EDiv 0, Rand 0)",
+            "remove [PeripheralLongTermKey] (it holds Ubuntu's own key)",
+            "remove [SlaveLongTermKey] (older name for [PeripheralLongTermKey]; it holds Ubuntu's own key)",
+        ])
+        self.assertEqual(same, ["address: C1:23:45:67:89:B0, the same in both systems",
+                                "address type: static", "identity resolving key: matches Windows'"])
+
+    def test_says_when_windows_key_is_already_there(self):
+        native = MX_INFO.replace("[LongTermKey]", "[PeripheralLongTermKey]").replace("2" * 32, LTK.hex().upper())
+        changes, _ = self.changes_and_same(native)
+        self.assertIn("copy Windows' key, which is already in [PeripheralLongTermKey]", changes[0])
+        self.assertIn("remove [PeripheralLongTermKey] (it holds a copy of Windows' key)", changes)
+
+    def test_lists_only_what_differs(self):
+        nearly = MX_INFO.replace("2" * 32, LTK.hex().upper()).replace("1" * 32, IRK.hex().upper())
+        changes, same = self.changes_and_same(nearly.replace("EDiv=0", "EDiv=5"))
+        self.assertEqual(changes, ["EDiv: 5 -> 0"])
+        self.assertIn("long-term key: Windows' key", same)
+        self.assertIn("key settings: Authenticated 2, EncSize 16, Rand 0", same)
+
+    def test_in_sync_regardless_of_blank_lines(self):
+        synced = MX_INFO.replace("2" * 32, LTK.hex().upper()).replace("1" * 32, IRK.hex().upper())
+        messages, same = self.changes_and_same(synced + "\n\n")
+        self.assertIsNone(same)
+        self.assertTrue(any("MX Master 4" in m and "already in sync, nothing to change" in m for m in messages))
 
     def test_ubuntu_paired_last_is_refused(self):
         s = self.store({"C1:23:45:67:89:B0": MX_INFO, "C1:23:45:67:89:B1": MX_INFO})
@@ -446,7 +487,11 @@ class SelectionTests(StoreCase):
     def test_only_the_chosen_device_is_synced(self):
         s = self.store({"C1:23:45:67:89:AF": MX_INFO, "AA:BB:CC:DD:EE:01": PAD_INFO})
         out, _, _, backups = self.run_sync(s, ["2"])
-        self.assertIn("  1. MX Master 4 (C1:23:45:67:89:B0): C1:23:45:67:89:AF -> C1:23:45:67:89:B0", out)
+        self.assertIn("  1. MX Master 4 (C1:23:45:67:89:B0)\n"
+                      "       Will change if you pick it:\n"
+                      "         - address: move Ubuntu's entry from C1:23:45:67:89:AF to C1:23:45:67:89:B0, "
+                      "the address Windows paired with\n", out)
+        self.assertIn("       Already correct, left as is:\n         - address type: static\n", out)
         self.assertIn("  2. Game", out)
         self.assertIn(ubtuntu_sync.NOT_LISTED_NOTE, out)
         self.assertLess(out.index("  2. Game"), out.index(ubtuntu_sync.NOT_LISTED_NOTE))

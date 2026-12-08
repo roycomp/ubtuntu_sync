@@ -371,11 +371,12 @@ class Info:
             raw = f.read()
         lines = raw.splitlines()
         self.original = raw
-        self.notes = []
+        self.changes = []  # what apply_windows changes, in plain words
+        self.same = []  # what was already right
         if "\r" in raw:
-            self.notes.append("removed Windows (CRLF) line endings")
+            self.changes.append("tidy the file: remove Windows (CRLF) line endings")
         if any(l != l.rstrip() for l in lines):
-            self.notes.append("removed trailing whitespace")
+            self.changes.append("tidy the file: remove spaces at the ends of lines")
         self.sections = [[None, []]]
         for line in (l.rstrip() for l in lines):
             m = re.fullmatch(r"\[(.+)\]", line)
@@ -428,45 +429,74 @@ class Info:
         return "\n".join(out) + "\n"
 
     def apply_windows(self, w):
-        note = self.notes.append
+        """Bring the file in line with Windows' pairing. Every check records
+        either what it changes (self.changes) or what was already right
+        (self.same)."""
+        change, same = self.changes.append, self.same.append
         gen = self.find("General")
         if gen is None:
             raise SyncError(f"{self.path} has no [General] section")
-        if self.get(gen, "AddressType") != w["addr_type"]:
-            note(f"AddressType -> {w['addr_type']}")
+        old_type = self.get(gen, "AddressType")
+        if old_type == w["addr_type"]:
+            same(f"address type: {old_type}")
+        else:
+            change(f"address type: {old_type or 'not set'} -> {w['addr_type']}")
             self.put(gen, "AddressType", w["addr_type"])
 
-        ltk = self.find("LongTermKey") or self.add_section("LongTermKey")
-        if (self.get(ltk, "Key") or "").upper() != w["ltk"]:
-            note("long-term key replaced with Windows' key")
-        self.put(ltk, "Key", w["ltk"])
+        # The long-term key encrypts every connection. Windows' key goes in
+        # [LongTermKey], the section used when Ubuntu connects to the device.
         secure = w["ediv"] == 0 and w["rand"] == 0  # LE Secure Connections
-        if self.get(ltk, "Authenticated") not in (("2", "3") if secure else ("0", "1")):
-            new = "2" if secure else "0"
-            note(f"Authenticated -> {new}")
-            self.put(ltk, "Authenticated", new)
-        for key, val in (("EncSize", w["enc_size"]), ("EDiv", w["ediv"]), ("Rand", w["rand"])):
-            if self.get(ltk, key) != str(val):
-                note(f"{key} -> {val}")
+        ltk = self.find("LongTermKey")
+        old_auth = self.get(ltk, "Authenticated")
+        auth = old_auth if old_auth in (("2", "3") if secure else ("0", "1")) else ("2" if secure else "0")
+        settings = [("Authenticated", auth), ("EncSize", str(w["enc_size"])),
+                    ("EDiv", str(w["ediv"])), ("Rand", str(w["rand"]))]
+        others = {name: (self.get(self.find(name), "Key") or "").upper()
+                  for name in ("PeripheralLongTermKey", "SlaveLongTermKey") if self.find(name)}
+        if ltk is None:
+            where = next((name for name, key in others.items() if key == w["ltk"]), None)
+            what = (f"copy Windows' key, which is already in [{where}], into a new [LongTermKey] section"
+                    if where else "add Windows' key in a new [LongTermKey] section")
+            change(f"long-term key: {what} ({', '.join(f'{k} {v}' for k, v in settings)})")
+            ltk = self.add_section("LongTermKey")
+            self.put(ltk, "Key", w["ltk"])
+            for key, val in settings:
                 self.put(ltk, key, val)
-        for stale in ("PeripheralLongTermKey", "SlaveLongTermKey"):
-            sec = self.find(stale)
-            if sec:
-                self.sections.remove(sec)
-                note(f"removed old [{stale}]")
+        else:
+            if (self.get(ltk, "Key") or "").upper() == w["ltk"]:
+                same("long-term key: Windows' key")
+            else:
+                change("long-term key: replace Ubuntu's key with Windows' key")
+                self.put(ltk, "Key", w["ltk"])
+            right = []
+            for key, val in settings:
+                old = self.get(ltk, key)
+                if old == val:
+                    right.append(f"{key} {val}")
+                else:
+                    change(f"{key}: {old if old is not None else 'not set'} -> {val}")
+                    self.put(ltk, key, val)
+            if right:
+                same("key settings: " + ", ".join(right))
+        for name, key in others.items():
+            holds = "a copy of Windows' key" if key == w["ltk"] else "Ubuntu's own key"
+            alias = "older name for [PeripheralLongTermKey]; " if name == "SlaveLongTermKey" else ""
+            change(f"remove [{name}] ({alias}it holds {holds})")
+            self.sections.remove(self.find(name))
 
         irk = self.find("IdentityResolvingKey")
         old = (self.get(irk, "Key") or "").upper()
         if w["irk"] is None:
             if irk:
+                change("identity resolving key: remove it (Windows has none for this device)")
                 self.sections.remove(irk)
-                note("removed IRK (Windows has none for this device)")
         elif old in (w["irk"], bytes.fromhex(w["irk"])[::-1].hex().upper()):
-            pass  # the device reused its IRK, so Ubuntu's copy is already right
+            same("identity resolving key: matches Windows'")  # devices may reuse it across pairings
         else:
+            change("identity resolving key: " + ("replace Ubuntu's key with Windows' key" if irk
+                                                 else "add Windows' key"))
             irk = irk or self.add_section("IdentityResolvingKey")
             self.put(irk, "Key", w["irk"])
-            note("identity resolving key replaced with Windows' key")
 
     def write(self, root):
         tmp = guard(self.path + ".new", root)
@@ -526,11 +556,17 @@ def plan(root, windows):
             claimed.add(src)
             info = bdevs[src]
             info.apply_windows(w)
-            if src == w["addr"] and info.render() == info.original:
-                messages.append(f"{label}: already in sync")
+            if src == w["addr"]:
+                info.same.insert(0, f"address: {src}, the same in both systems")
+            else:
+                info.changes.insert(0, f"address: move Ubuntu's entry from {src} to {w['addr']}, "
+                                       "the address Windows paired with")
+            if not info.changes:
+                messages.append(f"{label}: already in sync, nothing to change")
                 continue
             actions.append({"root": root, "adir": adir, "src": src, "dst": w["addr"], "label": label,
-                            "notes": info.notes, "win": w, "stale": [b for _, b in older if b != src]})
+                            "changes": info.changes, "same": info.same, "win": w,
+                            "stale": [b for _, b in older if b != src]})
     return actions, messages
 
 
@@ -632,13 +668,18 @@ def sync(args):
 
     actions, messages = plan(BLUEZ, windows)
     if actions:
-        print("\nDevices that can be synced:")
+        print("\nDevices that can be synced (nothing has been changed yet):")
         for number, a in enumerate(actions, 1):
-            move = f"{a['src']} -> {a['dst']}" if a["src"] != a["dst"] else "keys updated"
-            print(f"  {number}. {a['label']}: {move}")
-            for n in a["notes"]:
-                print(f"       - {n}")
-        print(f"\n  {NOT_LISTED_NOTE}")
+            print(f"\n  {number}. {a['label']}")
+            print("       Will change if you pick it:")
+            for c in a["changes"]:
+                print(f"         - {c}")
+            if a["same"]:
+                print("       Already correct, left as is:")
+                for s in a["same"]:
+                    print(f"         - {s}")
+        print("\n  Everything else in a device's settings (name, services, connection settings) is kept.")
+        print(f"  {NOT_LISTED_NOTE}")
     if messages:
         print("\nOther devices:" if actions else "")
         for m in messages:

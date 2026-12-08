@@ -27,21 +27,36 @@ to the address Windows paired with.
    ```
 
    It asks for your sudo password, then lists every device it can sync, with a
-   number and what would change for each. Type the numbers of the devices to
-   sync, separated by spaces. Only those are touched. Press Enter on its own to
-   cancel without changing anything.
+   number. For each device it shows what **will change** if you pick it, and
+   what is **already correct** and will be left as is. Nothing has been changed
+   at this point. Type the numbers of the devices to sync, separated by spaces.
+   Only those are touched. Press Enter on its own to cancel without changing
+   anything.
 
    ```
    Windows registry: /dev/nvme0n1p4 (mounted read-only for this run, now unmounted)
      ControlSet001, last written 2026-01-15 09:30
 
-   Devices that can be synced:
-     1. MX Master 4 (C1:23:45:67:89:B0): C1:23:45:67:89:AF -> C1:23:45:67:89:B0
-          - long-term key replaced with Windows' key
-          - identity resolving key replaced with Windows' key
-     2. Game Controller (AA:BB:CC:DD:EE:01): keys updated
-          - long-term key replaced with Windows' key
+   Devices that can be synced (nothing has been changed yet):
 
+     1. MX Master 4 (C1:23:45:67:89:B0)
+          Will change if you pick it:
+            - address: move Ubuntu's entry from C1:23:45:67:89:AF to C1:23:45:67:89:B0, the address Windows paired with
+            - long-term key: replace Ubuntu's key with Windows' key
+            - identity resolving key: replace Ubuntu's key with Windows' key
+          Already correct, left as is:
+            - address type: static
+            - key settings: Authenticated 2, EncSize 16, EDiv 0, Rand 0
+
+     2. Game Controller (AA:BB:CC:DD:EE:01)
+          Will change if you pick it:
+            - long-term key: replace Ubuntu's key with Windows' key
+          Already correct, left as is:
+            - address: AA:BB:CC:DD:EE:01, the same in both systems
+            - address type: public
+            - key settings: Authenticated 0, EncSize 16, EDiv 4660, Rand 1234605616436508552
+
+     Everything else in a device's settings (name, services, connection settings) is kept.
      If a device isn't listed, it may not have been paired in both systems in the right order: Ubuntu first, then Windows.
 
    Other devices:
@@ -70,6 +85,24 @@ Options:
 
 Needs Python 3, BlueZ, util-linux and sudo, all standard on Ubuntu. No extra
 packages.
+
+## Reading the device list
+
+| Term | Meaning |
+|---|---|
+| long-term key | The secret key the computer and device agreed on when pairing. It encrypts every connection. |
+| identity resolving key | Lets the computer recognise a device that hides its address by changing it. Kept if Ubuntu's matches Windows' either way round, since devices may reuse it. |
+| Authenticated | What kind of key it is: `0` older pairing method, `1` older method with a PIN check, `2` newer method (Secure Connections) without a PIN, `3` newer method with a PIN. Mice and most controllers use `2`. |
+| EncSize | The key's size in bytes. `16` (128 bits) is the maximum. |
+| EDiv, Rand | Numbers the older pairing method uses to pick which key to use. Always `0` with the newer method. |
+| `[PeripheralLongTermKey]`, `[SlaveLongTermKey]` | Sections where Ubuntu can keep a key from its own pairing ("Slave" is the older name for the same thing). The list says whether they hold Ubuntu's own key or a copy of Windows'. They are removed so only Windows' key is left. |
+| address type | `static`: a random address the device picked itself (Logitech style). `public`: a fixed address from the manufacturer. |
+
+If a removed section is described as holding **Ubuntu's own key**, Ubuntu and
+Windows have different keys for that device. That is expected right after you
+pair Ubuntu first and then Windows. If you didn't just pair it in Windows, the
+device may have paired with Ubuntu again since your last sync, and syncing
+would replace a working key with an out-of-date one.
 
 ## Safety
 
@@ -126,7 +159,8 @@ For each Bluetooth LE device in the Windows registry, on an adapter Ubuntu also
 has:
 
 - **Same address in Ubuntu:** listed, and its keys are updated if you pick it.
-  Shown as "already in sync" instead if nothing differs.
+  Shown under "Other devices" as "already in sync, nothing to change" instead
+  if nothing differs.
 - **Different address:** an Ubuntu entry with the same device name, a static
   random address, and an address at most 256 below Windows' is taken as the same
   device. It is listed, and if you pick it, the closest one is moved to Windows'
