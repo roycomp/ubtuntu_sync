@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+
+# Never commit pairing keys or backups
+*.reg
+*.tgz
+keys*.txt
